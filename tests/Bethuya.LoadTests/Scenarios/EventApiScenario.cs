@@ -12,13 +12,18 @@ namespace Bethuya.LoadTests.Scenarios;
 /// </summary>
 public static class EventApiScenario
 {
-    public static ScenarioProps CreateListScenario(string baseUrl)
+    /// <summary>Creates the event-list workload at the requested steady requests per second.</summary>
+    public static ScenarioProps CreateListScenario(string baseUrl, int rate = 2500) =>
+        CreateReadScenario("event_list", $"{baseUrl}/api/events", rate);
+
+    /// <summary>Creates a named GET workload for a read endpoint at the requested steady rate.</summary>
+    public static ScenarioProps CreateReadScenario(string name, string url, int rate)
     {
         HttpClient? httpClient = null;
 
-        return Scenario.Create("event_list", async context =>
+        return Scenario.Create(name, async context =>
         {
-            var request = Http.CreateRequest("GET", $"{baseUrl}/api/events")
+            var request = Http.CreateRequest("GET", url)
                 .WithHeader("Accept", "application/json");
 
             return await Http.Send(httpClient!, request);
@@ -39,7 +44,7 @@ public static class EventApiScenario
         .WithoutWarmUp()
         .WithLoadSimulations(
             Simulation.RampingInject(rate: 100, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(10)),
-            Simulation.Inject(rate: 2500, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(30)),
+            Simulation.Inject(rate: rate, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(30)),
             Simulation.RampingInject(rate: 100, interval: TimeSpan.FromSeconds(1), during: TimeSpan.FromSeconds(5))
         );
     }

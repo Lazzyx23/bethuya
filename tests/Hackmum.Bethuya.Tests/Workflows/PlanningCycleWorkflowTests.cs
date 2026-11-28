@@ -185,6 +185,76 @@ public sealed class PlanningCycleWorkflowTests
         await Assert.That(audit.AgentVersionTag.Length).IsLessThanOrEqualTo(200);
     }
 
+    [Test]
+    public async Task RetryingWorkItem_ReplaysDraftAndRejectsChangedInput()
+    {
+        await using var db = CreateDbContext();
+        var evt = await SeedEventAsync(db);
+        var service = new PlanningCycleService(db, new FakeAgentInvoker());
+        var cycle = await service.StartCycleAsync(evt.Id, new StartPlanningCycleRequest());
+        var request = new GeneratePlannerDraftRequest("retry", Constraints: "One hour");
+
+        var first = await service.GenerateDraftAsync(cycle.CycleId, request);
+        var replay = await service.GenerateDraftAsync(cycle.CycleId, request);
+        await Assert.That(replay.ActiveDraft!.DraftId).IsEqualTo(first.ActiveDraft!.DraftId);
+        await Assert.That(await db.PlannerInvocationAudits.CountAsync()).IsEqualTo(1);
+        await Assert.That(async () => await service.GenerateDraftAsync(
+            cycle.CycleId, request with { Constraints = "Two hours" })).Throws<InvalidOperationException>();
+    }
+
+    [Test]
+    public async Task ConcurrentGeneration_PostgresInvokesOnceAndReplaysSavedDraft()
+    {
+        var server = Environment.GetEnvironmentVariable("BETHUYA_TEST_POSTGRES");
+        Skip.Unless(!string.IsNullOrWhiteSpace(server), "Requires a PostgreSQL test server with database creation permission.");
+        var connection = new Npgsql.NpgsqlConnectionStringBuilder(server)
+        {
+            Database = $"planner_test_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<BethuyaDbContext>().UseNpgsql(connection.ConnectionString).Options;
+        await using var first = new BethuyaDbContext(options);
+        await using var second = new BethuyaDbContext(options);
+        try
+        {
+            await first.Database.EnsureCreatedAsync();
+            var evt = await SeedEventAsync(first);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var invocations = 0;
+            var invoker = new FakeAgentInvoker(beforeReply: async () =>
+            {
+                Interlocked.Increment(ref invocations);
+                entered.TrySetResult();
+                await release.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            });
+            var writer = new PlanningCycleService(first, invoker);
+            var reader = new PlanningCycleService(second, invoker);
+            var cycle = await writer.StartCycleAsync(evt.Id, new StartPlanningCycleRequest());
+            var request = new GeneratePlannerDraftRequest("concurrent");
+            var pending = writer.GenerateDraftAsync(cycle.CycleId, request);
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                await Assert.That(async () => await reader.GenerateDraftAsync(cycle.CycleId, request))
+                    .Throws<InvalidOperationException>();
+            }
+            finally
+            {
+                release.TrySetResult();
+                await pending;
+            }
+
+            var replay = await reader.GenerateDraftAsync(cycle.CycleId, request);
+            var current = await reader.GetActiveCycleAsync(evt.Id);
+            await Assert.That(current!.ActiveDraft!.DraftId).IsEqualTo(replay.ActiveDraft!.DraftId);
+            await Assert.That(invocations).IsEqualTo(1);
+            await Assert.That(await second.PlannerDrafts.CountAsync()).IsEqualTo(1);
+        }
+        finally
+        {
+            await first.Database.EnsureDeletedAsync();
+        }
+    }
     private static BethuyaDbContext CreateDbContext()
     {
         var options = new DbContextOptionsBuilder<BethuyaDbContext>()
@@ -216,9 +286,9 @@ public sealed class PlanningCycleWorkflowTests
     private sealed class FakeAgentInvoker(
         string? responseId = null,
         string? agentName = null,
-        string? agentVersionTag = null) : IAgentInvoker
+        string? agentVersionTag = null, Func<Task>? beforeReply = null) : IAgentInvoker
     {
-        public Task<PlannerInvocationResult> InvokePlannerAsync(
+        public async Task<PlannerInvocationResult> InvokePlannerAsync(
             PlannerInvocationInput input,
             string conversationId,
             string workItemId,
@@ -226,6 +296,11 @@ public sealed class PlanningCycleWorkflowTests
             string? correlationId,
             CancellationToken ct = default)
         {
+            if (beforeReply is not null)
+            {
+                await beforeReply();
+            }
+
             var agenda = new PlanningAgendaJson
             {
                 AgendaVersion = "1.0",
@@ -305,12 +380,12 @@ public sealed class PlanningCycleWorkflowTests
                 | 11:00 | 12:30 | Workshop |
                 """;
 
-            return Task.FromResult(new PlannerInvocationResult(
+            return new PlannerInvocationResult(
                 MarkdownAgenda: markdown,
                 AgendaJson: agenda,
                 ResponseId: responseId ?? $"resp-{workItemId}",
                 AgentName: agentName ?? "planner-hosted",
-                AgentVersionTag: agentVersionTag ?? "test-v1"));
+                AgentVersionTag: agentVersionTag ?? "test-v1");
         }
     }
 }
