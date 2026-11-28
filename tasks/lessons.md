@@ -973,3 +973,5 @@ The original backend implementation deferred the organizer UI, but the PRD succe
 
 ## 2026-11-20 - Outbox completion atomicity
 - An EF execution strategy alone does not make multiple database operations atomic. When recording the external publication result, wrap the conditional outbox completion and event-state update in an explicit transaction inside the execution strategy, and test rollback when the event update fails.
+
+- Verify the registered EF provider before designing database coordination. Bethuya infrastructure and migrations currently use PostgreSQL.

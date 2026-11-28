@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text.Json;
 using Hackmum.Bethuya.Backend.Agents;
@@ -7,6 +8,7 @@ using Hackmum.Bethuya.Core.Models;
 using Hackmum.Bethuya.Core.Planning;
 using Hackmum.Bethuya.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace Hackmum.Bethuya.Backend.Services;
 
@@ -19,23 +21,13 @@ public sealed class PlanningCycleService(BethuyaDbContext db, IAgentInvoker plan
 
     public async Task<PlanningCycleResponse?> GetActiveCycleAsync(Guid eventId, CancellationToken ct = default)
     {
-        var cycle = await db.PlanningCycles
+        var latest = await db.PlanningCycles.AsNoTracking()
             .Where(c => c.EventId == eventId)
             .OrderByDescending(c => c.CreatedAt)
+            .Select(c => new { Cycle = c, Draft = c.Drafts.FirstOrDefault(d => d.Id == c.ActiveDraftId) })
             .FirstOrDefaultAsync(ct);
 
-        if (cycle is null)
-        {
-            return null;
-        }
-
-        PlannerDraft? draft = null;
-        if (cycle.ActiveDraftId.HasValue)
-        {
-            draft = await db.PlannerDrafts.FirstOrDefaultAsync(d => d.Id == cycle.ActiveDraftId.Value, ct);
-        }
-
-        return ToCycleResponse(cycle, draft);
+        return latest is null ? null : ToCycleResponse(latest.Cycle, latest.Draft);
     }
 
     public async Task<PlanningCycleResponse> StartCycleAsync(Guid eventId, StartPlanningCycleRequest request, CancellationToken ct = default)
@@ -80,6 +72,7 @@ public sealed class PlanningCycleService(BethuyaDbContext db, IAgentInvoker plan
     public async Task<PlanningCycleResponse> GenerateDraftAsync(Guid cycleId, GeneratePlannerDraftRequest request, CancellationToken ct = default)
     {
         ValidateWorkItemId(request.WorkItemId);
+        await using var claim = await ClaimCycleAsync(cycleId, ct);
 
         var cycle = await db.PlanningCycles.FirstOrDefaultAsync(c => c.Id == cycleId, ct)
             ?? throw new KeyNotFoundException("Planning cycle not found.");
@@ -91,16 +84,6 @@ public sealed class PlanningCycleService(BethuyaDbContext db, IAgentInvoker plan
 
         var evt = await db.Events.FirstOrDefaultAsync(e => e.Id == cycle.EventId, ct)
             ?? throw new KeyNotFoundException("Event not found for planning cycle.");
-
-        var existingDraft = await db.PlannerDrafts
-            .Where(d => d.PlanningCycleId == cycleId && d.WorkItemId == request.WorkItemId)
-            .OrderByDescending(d => d.CreatedAt)
-            .FirstOrDefaultAsync(ct);
-
-        if (existingDraft is not null)
-        {
-            return ToCycleResponse(cycle, existingDraft);
-        }
 
         var invocationInput = new PlannerInvocationInput(
             EventId: evt.Id,
@@ -114,6 +97,18 @@ public sealed class PlanningCycleService(BethuyaDbContext db, IAgentInvoker plan
             HumanEditedMarkdown: request.HumanEditedMarkdown);
 
         var inputHash = AiAuditMetadata.ComputeInputHash(invocationInput);
+        var existingDraft = await db.PlannerDrafts.FirstOrDefaultAsync(
+            d => d.PlanningCycleId == cycleId && d.WorkItemId == request.WorkItemId, ct);
+        if (existingDraft is not null)
+        {
+            if (existingDraft.InputHash != inputHash)
+            {
+                throw new InvalidOperationException("This work item already has a draft for different input.");
+            }
+
+            return ToCycleResponse(cycle, existingDraft);
+        }
+
         var traceParent = AiAuditMetadata.NormalizeOptionalTraceMetadata(Activity.Current?.Id);
         var correlationId = AiAuditMetadata.NormalizeRequiredTraceMetadata(Activity.Current?.TraceId.ToString() ?? Guid.CreateVersion7().ToString("N"));
         var invocation = await plannerInvoker.InvokePlannerAsync(
@@ -261,6 +256,37 @@ public sealed class PlanningCycleService(BethuyaDbContext db, IAgentInvoker plan
             PublishedBy: snapshot.PublishedBy);
     }
 
+    private async Task<NpgsqlConnection?> ClaimCycleAsync(Guid cycleId, CancellationToken ct)
+    {
+        if (!db.Database.IsRelational())
+        {
+            return null;
+        }
+
+        // One generator per conversation. Closing this physical session releases its lock on every exit.
+        var source = (NpgsqlConnection)db.Database.GetDbConnection();
+        var options = new NpgsqlConnectionStringBuilder(source.ConnectionString) { Pooling = false };
+        var connection = source.CloneWith(options.ConnectionString);
+        try
+        {
+            await connection.OpenAsync(ct);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT pg_try_advisory_lock($1)";
+            // The low 64 bits include the random suffix of our time-ordered UUIDs.
+            command.Parameters.AddWithValue(BinaryPrimitives.ReadInt64LittleEndian(cycleId.ToByteArray().AsSpan(8)));
+            if (await command.ExecuteScalarAsync(ct) is not true)
+            {
+                throw new InvalidOperationException("Draft generation is in progress for this cycle. Retry shortly.");
+            }
+
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
     private static void ValidateWorkItemId(string workItemId)
     {
         if (string.IsNullOrWhiteSpace(workItemId))
